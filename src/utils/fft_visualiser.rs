@@ -2,6 +2,7 @@ use arrayvec::ArrayVec;
 use realfft::{RealFftPlanner, RealToComplex};
 use rodio_tap::{FrameReader, FrameReaderConfig, TapReader};
 use rustfft::num_complex::Complex;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch::Sender;
@@ -74,10 +75,12 @@ fn hann_window(idx: usize, len: usize) -> f32 {
 struct CustomSpectrumAnalyzer {
     fft_len: usize,
     bins: Vec<FrequencyBin>,
-    channel_histories: Vec<Vec<f32>>,
+    channel_histories: Vec<VecDeque<f32>>,
+    hann: Vec<f32>,
     fft: Arc<dyn RealToComplex<f32>>,
     fft_input: Vec<f32>,
     fft_output: Vec<Complex<f32>>,
+    magnitudes: Vec<f32>,
     normalize_by_fft_size: bool,
     current_sample_rate: u32,
 }
@@ -102,13 +105,19 @@ impl CustomSpectrumAnalyzer {
         let fft = fft_planner.plan_fft_forward(fft_len);
         let fft_input = fft.make_input_vec();
         let fft_output = fft.make_output_vec();
+        let hann = (0..fft_len).map(|idx| hann_window(idx, fft_len)).collect();
+        let magnitudes = vec![0.0; fft_output.len()];
         Self {
             fft_len,
             bins,
-            channel_histories: vec![Vec::with_capacity(fft_len); num_channels],
+            channel_histories: (0..num_channels)
+                .map(|_| VecDeque::with_capacity(fft_len))
+                .collect(),
+            hann,
             fft,
             fft_input,
             fft_output,
+            magnitudes,
             normalize_by_fft_size,
             current_sample_rate: sample_rate,
         }
@@ -122,20 +131,15 @@ impl CustomSpectrumAnalyzer {
         if channels == 0 || batch.is_empty() {
             return None;
         }
-        for hist in &mut self.channel_histories {
-            if hist.capacity() < self.fft_len {
-                hist.reserve(self.fft_len - hist.len());
-            }
-        }
         for frame in batch {
             for ch in 0..channels {
                 if frame.len() > ch {
                     let sample = frame[ch];
                     let hist = &mut self.channel_histories[ch];
-                    hist.push(sample);
-                    if hist.len() > self.fft_len {
-                        hist.remove(0);
+                    if hist.len() == self.fft_len {
+                        hist.pop_front();
                     }
+                    hist.push_back(sample);
                 }
             }
         }
@@ -146,26 +150,22 @@ impl CustomSpectrumAnalyzer {
         {
             return None;
         }
+
         let mut all_channel_bins = Vec::with_capacity(channels);
         for ch in 0..channels {
             let hist = &self.channel_histories[ch];
-            self.fft_input.fill(0.0);
-            let start = self.fft_len - hist.len();
             for (i, &sample) in hist.iter().enumerate() {
-                let idx = start + i;
-                let windowed = sample * hann_window(idx, self.fft_len);
-                self.fft_input[idx] = windowed;
+                self.fft_input[i] = sample * self.hann[i];
             }
             let _ = self.fft.process(&mut self.fft_input, &mut self.fft_output);
-            let mut magnitudes = vec![0.0; self.fft_output.len()];
             for (i, c) in self.fft_output.iter().enumerate() {
                 let mut mag = (c.re * c.re + c.im * c.im).sqrt();
                 if self.normalize_by_fft_size {
                     mag /= self.fft_len as f32;
                 }
-                magnitudes[i] = mag;
+                self.magnitudes[i] = mag;
             }
-            let bin_energies = self.aggregate_bins(&magnitudes);
+            let bin_energies = self.aggregate_bins(&self.magnitudes);
             all_channel_bins.push(bin_energies);
         }
         Some(all_channel_bins)

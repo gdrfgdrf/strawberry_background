@@ -19,8 +19,7 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_util::sync::CancellationToken;
 use tracing::Level;
 
-const POSITION_INTERVAL: Duration = Duration::from_millis(100);
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub struct RodioEngine {
     handle: RwLock<Option<MixerDeviceSink>>,
@@ -145,7 +144,6 @@ impl AudioEngine for RodioEngine {
         let cloned_player = player.clone();
         let cloned_cancellation_token = cancellation_token;
         std::thread::spawn(move || {
-            let mut last_sent_position: Option<Duration> = None;
             let mut last_sent_status: Option<AudioEngineStatus> = None;
 
             loop {
@@ -169,18 +167,7 @@ impl AudioEngine for RodioEngine {
                 }
 
                 if status == AudioEngineStatus::Playing {
-                    let position = player.get_pos();
-                    let due = match last_sent_position {
-                        None => true,
-                        Some(previous) => {
-                            position.saturating_sub(previous) >= POSITION_INTERVAL
-                                || position < previous
-                        }
-                    };
-                    if due {
-                        last_sent_position = Some(position);
-                        let _ = position_sender.send(position);
-                    }
+                    let _ = position_sender.send(player.get_pos());
                 }
 
                 sleep(POLL_INTERVAL)

@@ -261,11 +261,9 @@ impl ReqwestBackend {
             request_builder = request_builder.header(reqwest::header::CONTENT_TYPE, content_type);
         }
 
-        if endpoint.body.is_some() {
-            let body = endpoint.body.unwrap();
+        if let Some(body) = endpoint.body {
             let body = if endpoint.requires_encryption {
-                let body = self.encryption_provider.as_ref().unwrap().encrypt(&body)?;
-                body
+                self.encryption_provider.as_ref().unwrap().encrypt(&body)?
             } else {
                 body
             };
@@ -335,8 +333,8 @@ impl HttpClient for ReqwestBackend {
 
         let mut body: Vec<u8>;
         let content_length = response.content_length();
-        if content_length.is_some() {
-            tracing::info!(content_length = ?content_length, "reading response stream");
+        if let Some(length) = content_length {
+            tracing::debug!(content_length = ?length, "reading response stream");
 
             let stream = response.bytes_stream();
             let stream = stream
@@ -347,12 +345,8 @@ impl HttpClient for ReqwestBackend {
             let async_read = stream.into_async_read();
             let tokio_async_read = async_read.compat();
 
-            let mut reader = AsyncProgressReader::new(
-                tokio_async_read,
-                content_length.unwrap(),
-                move |_, _, _| {},
-            );
-            body = Vec::new();
+            let mut reader = AsyncProgressReader::new(tokio_async_read, length, move |_, _, _| {});
+            body = Vec::with_capacity(length as usize);
 
             tokio::io::copy(&mut reader, &mut body)
                 .await

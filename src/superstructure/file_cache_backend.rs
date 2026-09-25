@@ -521,7 +521,7 @@ impl AsyncFileOperator for DefaultAsyncFileOperator {
             return Self::read_file(path).await;
         }
         let request = request.unwrap();
-        Ok(request.bytes.clone().to_vec())
+        Ok(request.bytes.to_vec())
     }
 
     async fn ensure_single(&self, path: &String, duration: Duration) -> Result<(), CacheError> {

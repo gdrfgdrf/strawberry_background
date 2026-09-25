@@ -3,6 +3,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::sync::Arc;
 
+pub const SHARED_BUFFER_INITIAL_CAPACITY: usize = 1024 * 64;
+
 #[derive(Debug)]
 pub struct SharedBuffer {
     pub data: Mutex<Vec<u8>>,
@@ -15,7 +17,12 @@ impl SharedBuffer {
     pub fn reserve(&self, expected_total_size: usize) {
         let mut data = self.data.lock();
         let additional = expected_total_size.saturating_sub(data.len());
-        data.reserve_exact(additional);
+        data.reserve(additional);
+    }
+
+    pub fn reset(&self) {
+        let mut data = self.data.lock();
+        *data = Vec::with_capacity(SHARED_BUFFER_INITIAL_CAPACITY);
     }
 }
 
@@ -49,7 +56,12 @@ impl StreamingReader {
 
     pub fn wait_for_data(&mut self, min_bytes: usize) -> io::Result<()> {
         let mut data = self.shared.data.lock();
-        while data.len() < min_bytes && !*self.shared.eof.lock() {
+        while data.len() < min_bytes {
+            // `parking_lot::Condvar::wait` 会在等待期间释放 data 锁并在醒来后重新持有。
+            // 这里先把 eof 读出来，避免在持有 data 锁的表达式里再嵌套获取第二把锁。
+            if *self.shared.eof.lock() {
+                break;
+            }
             self.shared.condvar.wait(&mut data);
         }
         if data.len() >= min_bytes {
