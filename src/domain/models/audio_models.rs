@@ -24,7 +24,7 @@ pub enum AudioError {
     RecorderDisposed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioEngineStatus {
     Default,
     Paused,

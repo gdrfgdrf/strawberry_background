@@ -19,6 +19,9 @@ use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_util::sync::CancellationToken;
 use tracing::Level;
 
+const POSITION_INTERVAL: Duration = Duration::from_millis(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 pub struct RodioEngine {
     handle: RwLock<Option<MixerDeviceSink>>,
     player: RwLock<Option<Arc<Player>>>,
@@ -142,27 +145,45 @@ impl AudioEngine for RodioEngine {
         let cloned_player = player.clone();
         let cloned_cancellation_token = cancellation_token;
         std::thread::spawn(move || {
+            let mut last_sent_position: Option<Duration> = None;
+            let mut last_sent_status: Option<AudioEngineStatus> = None;
+
             loop {
                 if cloned_cancellation_token.is_cancelled() {
                     return;
                 }
 
-                let position = player.get_pos();
-                let _ = position_sender.send(position);
                 let is_paused = player.is_paused();
                 let is_empty = player.empty();
 
-                if is_paused {
-                    let _ = status_sender.send(AudioEngineStatus::Paused);
+                let status = if is_paused {
+                    AudioEngineStatus::Paused
+                } else if is_empty {
+                    AudioEngineStatus::Finished
                 } else {
-                    if !is_empty {
-                        let _ = status_sender.send(AudioEngineStatus::Playing);
-                    } else {
-                        let _ = status_sender.send(AudioEngineStatus::Finished);
+                    AudioEngineStatus::Playing
+                };
+                if last_sent_status != Some(status) {
+                    last_sent_status = Some(status);
+                    let _ = status_sender.send(status);
+                }
+
+                if status == AudioEngineStatus::Playing {
+                    let position = player.get_pos();
+                    let due = match last_sent_position {
+                        None => true,
+                        Some(previous) => {
+                            position.saturating_sub(previous) >= POSITION_INTERVAL
+                                || position < previous
+                        }
+                    };
+                    if due {
+                        last_sent_position = Some(position);
+                        let _ = position_sender.send(position);
                     }
                 }
 
-                sleep(Duration::from_millis(10))
+                sleep(POLL_INTERVAL)
             }
         });
 
