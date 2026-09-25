@@ -71,3 +71,10 @@ crossbeam-channel = "0.5.15"
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 audio-recorder-rs = { git = "https://github.com/gdrfgdrf/audio-recorder-rs" }
 crossbeam-channel = "0.5.15"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

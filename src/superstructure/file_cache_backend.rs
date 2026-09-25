@@ -11,11 +11,12 @@ use parking_lot::{Mutex, RwLock};
 use sea_orm::{ActiveValue, IntoActiveModel};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
+
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -236,8 +237,14 @@ impl DefaultAsyncFileOperator {
     }
 
     async fn read_file(path: &String) -> Result<Vec<u8>, CacheError> {
-        let bytes = tokio::fs::read(path).await?;
-        Ok(bytes)
+        let mut file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .await?;
+        let size = file.metadata().await?.len();
+        let mut buffer = Vec::<u8>::with_capacity(size as usize);
+        file.read_to_end(&mut buffer).await?;
+        Ok(buffer)
     }
 
     pub fn init(&self) {

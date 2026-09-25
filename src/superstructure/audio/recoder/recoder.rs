@@ -10,7 +10,7 @@ use crossbeam_channel::Receiver;
 use futures::Stream;
 use futures_util::StreamExt;
 #[cfg(target_os = "android")]
-use jni::JNIEnv;
+use jni::JavaVM;
 #[cfg(target_os = "android")]
 use jni::objects::GlobalRef;
 use parking_lot::{Mutex, RwLock};
@@ -21,10 +21,6 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 #[cfg(target_os = "android")]
 use std::time::Duration;
-#[cfg(target_os = "android")]
-use jni::AttachGuard;
-#[cfg(target_os = "android")]
-use jni::JavaVM;
 use tokio::sync::mpsc;
 use tokio::sync::watch::{Sender, channel};
 #[cfg(target_os = "android")]
@@ -273,7 +269,6 @@ impl DesktopAudioRecorderBackend {
         tokio_stream::wrappers::ReceiverStream::new(stream_rx)
     }
 
-    /// copied from audio_recorder_rs's get_default_device.rs
     pub fn get_default_output_device() -> Result<Device, AudioError> {
         #[cfg(target_os = "macos")]
         {
@@ -374,22 +369,18 @@ impl AudioRecorderBackend for DesktopAudioRecorderBackend {
 }
 
 #[cfg(target_os = "android")]
-pub struct AndroidAudioRecorderBackend<'a> {
+pub struct AndroidAudioRecorderBackend {
     vm: JavaVM,
-    guard: AttachGuard<'a>,
-    env: RwLock<Option<JNIEnv<'a>>>,
     context: GlobalRef,
     mic: RwLock<Option<Arc<AudioMicrophone>>>,
     mic_stream: RwLock<Option<Arc<AudioMicrophoneStream>>>,
 }
 
 #[cfg(target_os = "android")]
-impl<'a> AndroidAudioRecorderBackend<'a> {
-    pub fn new(vm: JavaVM, guard: AttachGuard<'a>, env: JNIEnv<'a>, context: GlobalRef) -> AndroidAudioRecorderBackend<'a> {
+impl AndroidAudioRecorderBackend {
+    pub fn new(vm: JavaVM, context: GlobalRef) -> AndroidAudioRecorderBackend {
         Self {
             vm,
-            guard,
-            env: RwLock::new(Some(env)),
             context,
             mic: RwLock::new(None),
             mic_stream: RwLock::new(None),
@@ -398,7 +389,7 @@ impl<'a> AndroidAudioRecorderBackend<'a> {
 }
 
 #[cfg(target_os = "android")]
-impl<'a> AudioRecorderBackend for AndroidAudioRecorderBackend<'a> {
+impl AudioRecorderBackend for AndroidAudioRecorderBackend {
     fn start(
         &self,
         source: AudioRecordSource,
@@ -408,10 +399,10 @@ impl<'a> AudioRecorderBackend for AndroidAudioRecorderBackend<'a> {
     ) -> Result<impl Stream<Item = Vec<f32>>, AudioError> {
         match source {
             AudioRecordSource::Mic => {
-                let mut env = self.env.write();
-                if env.is_none() {
-                    return Err(AudioError::JNIEnvironmentRequired);
-                }
+                let env = self
+                    .vm
+                    .attach_current_thread_permanently()
+                    .map_err(|_| AudioError::JNIEnvironmentRequired)?;
 
                 let sample_rate = match sample_rate {
                     None => SampleRate::Rate8000,
@@ -441,7 +432,7 @@ impl<'a> AudioRecorderBackend for AndroidAudioRecorderBackend<'a> {
                 };
 
                 let mic = Arc::new(AudioMicrophone::new(
-                    env.take().unwrap(),
+                    env,
                     &self.context,
                     sample_rate,
                     channels
@@ -514,7 +505,7 @@ impl AudioMicrophoneStream {
         let (sender, _) = channel(Vec::new());
         let cloned_sender = sender.clone();
 
-        let abort_handle = spawn_blocking(move || async move {
+        let abort_handle = tokio::spawn(async move {
             loop {
                 match mic.read(chunk_duration.as_millis() as i32).await {
                     Ok(raw_data) => {

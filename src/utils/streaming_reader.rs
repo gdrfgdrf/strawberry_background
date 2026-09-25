@@ -8,7 +8,15 @@ pub struct SharedBuffer {
     pub data: Mutex<Vec<u8>>,
     pub eof: Mutex<bool>,
     pub condvar: Condvar,
-    pub length: Mutex<Option<u64>>
+    pub length: Mutex<Option<u64>>,
+}
+
+impl SharedBuffer {
+    pub fn reserve(&self, expected_total_size: usize) {
+        let mut data = self.data.lock();
+        let additional = expected_total_size.saturating_sub(data.len());
+        data.reserve_exact(additional);
+    }
 }
 
 #[derive(Debug)]
@@ -29,7 +37,7 @@ impl StreamingReader {
     pub fn is_eof(&self) -> bool {
         *self.shared.eof.lock()
     }
-    
+
     pub fn length(&self) -> Option<u64> {
         let length = self.shared.length.lock();
         length.clone()

@@ -26,7 +26,7 @@ pub struct RodioEngine {
     position_sender: Arc<sync::watch::Sender<Duration>>,
     status_sender: Arc<sync::watch::Sender<AudioEngineStatus>>,
     tap_reader_sender: Arc<sync::watch::Sender<Option<Arc<TapReader>>>>,
-    cancellation_token: CancellationToken,
+    cancellation_token: RwLock<CancellationToken>,
     _session: tracing::span::Span,
 }
 
@@ -39,7 +39,7 @@ impl RodioEngine {
             position_sender: Arc::new(sync::watch::channel(Duration::ZERO).0),
             status_sender: Arc::new(sync::watch::channel(AudioEngineStatus::Default).0),
             tap_reader_sender: Arc::new(sync::watch::channel(None).0),
-            cancellation_token: CancellationToken::new(),
+            cancellation_token: RwLock::new(CancellationToken::new()),
             _session: tracing::span!(Level::INFO, "rodio-engine"),
         }
     }
@@ -92,6 +92,12 @@ impl RodioEngine {
 impl AudioEngine for RodioEngine {
     #[tracing::instrument(skip(self), parent = &self._session)]
     fn init(&self) -> Result<(), AudioError> {
+        {
+            self.cancellation_token.read().cancel();
+        }
+        let cancellation_token = CancellationToken::new();
+        *self.cancellation_token.write() = cancellation_token.clone();
+
         let error_sender = self.error_sender.clone();
         let position_sender = self.position_sender.clone();
         let status_sender = self.status_sender.clone();
@@ -101,7 +107,7 @@ impl AudioEngine for RodioEngine {
                 x.with_error_callback(move |error| {
                     let _ = error_sender.send(AudioError::ErrorForward(error.to_string()));
                 })
-                .open_stream()
+                    .open_stream()
             })
             .or_else(|original_err| {
                 tracing::error!(error = %original_err, "get default device error, trying fallback devices");
@@ -134,7 +140,7 @@ impl AudioEngine for RodioEngine {
             })?;
         let player = Arc::new(Player::connect_new(handle.mixer()));
         let cloned_player = player.clone();
-        let cloned_cancellation_token = self.cancellation_token.clone();
+        let cloned_cancellation_token = cancellation_token;
         std::thread::spawn(move || {
             loop {
                 if cloned_cancellation_token.is_cancelled() {
@@ -286,10 +292,10 @@ impl AudioEngine for RodioEngine {
                     .with_byte_len(length)
                     .with_data(streaming_reader)
                     .build()?;
-                let (reader, adapter) = TapReader::<2>::new(source);
-                player.append(adapter);
+                // let (reader, adapter) = TapReader::<2>::new(source);
+                player.append(source);
                 player.play();
-                let _ = self.tap_reader_sender.send(Some(reader));
+                let _ = self.tap_reader_sender.send(None);
                 Ok(())
             }
         }
@@ -307,6 +313,12 @@ impl AudioEngine for RodioEngine {
                 Ok(())
             }
         }
+    }
+}
+
+impl Drop for RodioEngine {
+    fn drop(&mut self) {
+                        self.cancellation_token.read().cancel();
     }
 }
 
