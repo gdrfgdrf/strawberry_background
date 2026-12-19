@@ -7,7 +7,7 @@ use futures_util::stream::BoxStream;
 pub struct HttpEndpoint {
     pub path: String,
     pub domain: String,
-    pub body: Option<Vec<u8>>,
+    pub body: Option<Bytes>,
     pub timeout: Duration,
 
     pub headers: Option<Vec<(String, String)>>,

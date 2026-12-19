@@ -12,6 +12,8 @@ pub struct Model {
     pub filename: String,
     pub sentence: String,
     pub channel_id: i64,
+    pub compressed: bool,
+    pub original_size: Option<i64>,
     #[sea_orm(belongs_to, from = "channel_id", to = "id")]
     pub channel: HasOne<super::cache_channels::Entity>
 }

@@ -8,9 +8,11 @@ use crate::domain::traits::http_traits::{DecryptionProvider, EncryptionProvider,
 use crate::infrastructure::http::cookie_backend::DatabaseCookieStore;
 use crate::service::config::HttpConfig;
 use crate::utils::progress_reader::AsyncProgressReader;
-use crate::utils::stream_with_callback::StreamCallbackExt;
+use arc_swap::ArcSwap;
+use bytes::Bytes;
 use chrono::{DateTime, FixedOffset, Utc};
 use futures_util::TryStreamExt;
+use parking_lot::RwLock;
 use reqwest::{Client, Method, Proxy, Response, Url};
 use sea_orm::ActiveValue;
 use std::io::ErrorKind;
@@ -19,93 +21,164 @@ use std::time::{Duration, SystemTime};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Level, span};
 
+#[derive(Debug, Clone, Copy)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub base_delay: Duration,
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_delay: Duration::from_millis(250),
+            max_delay: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ClientBlueprint {
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    pool_idle_timeout: Duration,
+    max_connections_per_host: usize,
+    tls_danger_accept_invalid_hostnames: bool,
+    tls_danger_accept_invalid_certs: bool,
+    all_proxy: Option<String>,
+    host_proxy: Vec<(String, String)>,
+}
+
+impl ClientBlueprint {
+    fn from_config(config: &HttpConfig) -> Self {
+        Self {
+            connect_timeout: config.connect_timeout,
+            request_timeout: config.request_timeout,
+            pool_idle_timeout: config.pool_idle_timeout,
+            max_connections_per_host: config.max_connections_per_host,
+            tls_danger_accept_invalid_hostnames: config.tls_danger_accept_invalid_hostnames,
+            tls_danger_accept_invalid_certs: config.tls_danger_accept_invalid_certs,
+            all_proxy: config.all_proxy.clone(),
+            host_proxy: config.host_proxy.clone().unwrap_or_default(),
+        }
+    }
+
+    fn build_client(&self) -> Result<Client, HttpClientError> {
+        let mut builder = Client::builder()
+            .pool_idle_timeout(self.pool_idle_timeout)
+            .connect_timeout(self.connect_timeout)
+            .timeout(self.request_timeout)
+            .tls_danger_accept_invalid_hostnames(self.tls_danger_accept_invalid_hostnames)
+            .tls_danger_accept_invalid_certs(self.tls_danger_accept_invalid_certs)
+            .pool_max_idle_per_host(self.max_connections_per_host);
+
+        if let Some(all_proxy) = self.all_proxy.as_deref() {
+            if !all_proxy.is_empty() {
+                let proxy = Proxy::all(all_proxy)
+                    .map_err(|e| HttpClientError::Configuration(format!("invalid proxy: {e}")))?;
+                builder = builder.proxy(proxy);
+            }
+        }
+
+        if !self.host_proxy.is_empty() {
+            let host_proxy = self.host_proxy.clone();
+            let proxy = Proxy::custom(move |url| {
+                let host = url.host_str()?;
+                for (target, proxy) in host_proxy.iter() {
+                    if target == host {
+                        if let Ok(proxy_url) = Url::parse(proxy) {
+                            return Some(proxy_url);
+                        }
+                    }
+                }
+                None::<Url>
+            });
+            builder = builder.proxy(proxy);
+        }
+
+        builder
+            .build()
+            .map_err(|e| HttpClientError::Network(e.to_string()))
+    }
+}
+
 pub struct ReqwestBackend {
-    encryption_provider: Option<Arc<dyn EncryptionProvider>>,
-    decryption_provider: Option<Arc<dyn DecryptionProvider>>,
+    encryption_provider: RwLock<Option<Arc<dyn EncryptionProvider>>>,
+    decryption_provider: RwLock<Option<Arc<dyn DecryptionProvider>>>,
     cookie_store: DatabaseCookieStore,
-    client: Client,
+    client: ArcSwap<Client>,
+    blueprint: RwLock<ClientBlueprint>,
+    retry_policy: RwLock<RetryPolicy>,
     _session: span::Span,
 }
 
 impl ReqwestBackend {
     pub fn new(cookie_store: DatabaseCookieStore) -> Result<Self, HttpClientError> {
-        let client = Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(60))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| HttpClientError::Network(e.to_string()))?;
-        Ok(Self {
+        let config = HttpConfig {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(30),
+            pool_idle_timeout: Duration::from_secs(90),
+            max_connections_per_host: 100,
+            cookie_config: None,
             encryption_provider: None,
             decryption_provider: None,
-            cookie_store,
-            client,
-            _session: span!(Level::INFO, "reqwest-backend"),
-        })
+            all_proxy: None,
+            host_proxy: None,
+            tls_danger_accept_invalid_hostnames: false,
+            tls_danger_accept_invalid_certs: false,
+        };
+        Self::from_blueprint(config, cookie_store)
     }
 
     pub fn with_parameters(
         config: HttpConfig,
         cookie_store: DatabaseCookieStore,
     ) -> Result<Self, HttpClientError> {
-        let _session = span!(Level::INFO, "reqwest-backend");
-        let _ = _session.enter();
+        Self::from_blueprint(config, cookie_store)
+    }
 
-        tracing::debug!(
-            pool_idle_timeout = ?config.pool_idle_timeout,
-            connect_timeout = ?config.connect_timeout,
-            request_timeout = ?config.request_timeout,
-            max_connections = config.max_connections_per_host,
-            "building HTTP client"
-        );
+    fn from_blueprint(
+        config: HttpConfig,
+        cookie_store: DatabaseCookieStore,
+    ) -> Result<Self, HttpClientError> {
+        let session = span!(Level::INFO, "reqwest-backend");
+        let _ = session.enter();
 
-        let mut client = Client::builder()
-            .pool_idle_timeout(config.pool_idle_timeout)
-            .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .tls_danger_accept_invalid_hostnames(config.tls_danger_accept_invalid_hostnames)
-            .tls_danger_accept_invalid_certs(config.tls_danger_accept_invalid_certs)
-            .pool_max_idle_per_host(config.max_connections_per_host);
-
-        if let Some(all_proxy) = config.all_proxy {
-            tracing::debug!(proxy = %all_proxy, "setting global proxy");
-            client = client.proxy(Proxy::all(all_proxy).unwrap());
-        }
-        if let Some(host_proxy) = config.host_proxy {
-            tracing::debug!(
-                host_count = host_proxy.len(),
-                "setting host-specific proxies"
-            );
-            let proxy = Proxy::custom(move |url| {
-                let host_str = url.host_str()?;
-                for (host, proxy) in host_proxy.iter() {
-                    if host.to_string() == host_str.to_string() {
-                        let proxy_url = Url::parse(proxy);
-                        if proxy_url.is_err() {
-                            break;
-                        }
-                        let proxy_url = proxy_url.unwrap();
-                        return Some(proxy_url);
-                    }
-                }
-
-                return None::<Url>;
-            });
-            client = client.proxy(proxy);
-        }
-
-        let client = client.build().map_err(|e| {
-            tracing::debug!(error = %e, "build HTTP client error");
-            HttpClientError::Network(e.to_string())
-        })?;
+        let blueprint = ClientBlueprint::from_config(&config);
+        let client = blueprint.build_client()?;
 
         Ok(Self {
-            encryption_provider: config.encryption_provider,
-            decryption_provider: config.decryption_provider,
+            encryption_provider: RwLock::new(config.encryption_provider),
+            decryption_provider: RwLock::new(config.decryption_provider),
             cookie_store,
-            client,
-            _session,
+            client: ArcSwap::from_pointee(client),
+            blueprint: RwLock::new(blueprint),
+            retry_policy: RwLock::new(RetryPolicy::default()),
+            _session: session,
         })
+    }
+
+    pub fn set_proxy(
+        &self,
+        all_proxy: Option<String>,
+        host_proxy: Option<Vec<(String, String)>>,
+    ) -> Result<(), HttpClientError> {
+        let mut blueprint = self.blueprint.write();
+        blueprint.all_proxy = all_proxy;
+        blueprint.host_proxy = host_proxy.unwrap_or_default();
+        let new_client = blueprint.build_client()?;
+        self.client.store(Arc::new(new_client));
+        tracing::info!("proxy reloaded");
+        Ok(())
+    }
+
+    pub fn clear_proxy(&self) -> Result<(), HttpClientError> {
+        self.set_proxy(None, None)
+    }
+
+    pub fn set_retry_policy(&self, policy: RetryPolicy) {
+        *self.retry_policy.write() = policy;
     }
 
     fn convert_method(method: &HttpMethod) -> Method {
@@ -116,16 +189,10 @@ impl ReqwestBackend {
             HttpMethod::Delete => Method::DELETE,
         }
     }
-}
 
-impl ReqwestBackend {
     fn system_time_to_utf8(system_time: Option<SystemTime>) -> Option<DateTime<FixedOffset>> {
-        if system_time.is_none() {
-            return None;
-        }
-
-        let utc: DateTime<Utc> = system_time.unwrap().into();
-        Some(utc.with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap()))
+        let utc: DateTime<Utc> = system_time?.into();
+        Some(utc.with_timezone(&FixedOffset::east_opt(8 * 3600)?))
     }
 
     #[tracing::instrument(skip(self, request_builder), parent = &self._session)]
@@ -136,11 +203,9 @@ impl ReqwestBackend {
     ) -> Result<reqwest::RequestBuilder, HttpClientError> {
         let cookies = self.cookie_store.get_for_url(url).await?;
         if cookies.is_empty() {
-            tracing::debug!("cookies is empty");
             return Ok(request_builder);
         }
 
-        tracing::debug!(cookie_count = %cookies.len(), "preparing cookie headers");
         let cookie_header: String = cookies
             .iter()
             .map(|(key, value)| format!("{}={}", key.name, value.value))
@@ -158,80 +223,67 @@ impl ReqwestBackend {
 
     #[tracing::instrument(skip(self, response), parent = &self._session)]
     async fn extract_cookies(&self, response: &Response) -> Result<(), HttpClientError> {
-        tracing::debug!(url = %response.url(), "extracting cookies");
+        let Some(host) = response.url().host_str() else {
+            return Ok(());
+        };
+        let host = host.to_string();
 
-        if let Some(url) = response.url().host_str() {
-            for cookie in response.cookies() {
-                let name = cookie.name();
-                let value = cookie.value();
+        for cookie in response.cookies() {
+            let first_same_site = if cookie.same_site_lax() {
+                SameSite::Lax
+            } else {
+                SameSite::Strict
+            };
+            let second_same_site = if cookie.same_site_strict() {
+                SameSite::Strict
+            } else {
+                SameSite::Lax
+            };
+            let same_site = (first_same_site == second_same_site).then_some(first_same_site);
 
-                let first_same_site = match cookie.same_site_lax() {
-                    true => SameSite::Lax,
-                    false => SameSite::Strict,
-                };
-                let second_same_site = match cookie.same_site_strict() {
-                    true => SameSite::Strict,
-                    false => SameSite::Lax,
-                };
+            let now = Self::system_time_to_utf8(Some(SystemTime::now()))
+                .ok_or_else(|| HttpClientError::Configuration("invalid timestamp".to_string()))?;
+            let key = CookieKeysActiveModel {
+                id: ActiveValue::NotSet,
+                path: ActiveValue::Set(response.url().path().to_string()),
+                name: ActiveValue::Set(cookie.name().to_string()),
+                domain: ActiveValue::Set(host.clone()),
+            };
+            let value = CookiesActiveModel {
+                id: ActiveValue::NotSet,
+                key_id: ActiveValue::NotSet,
+                value: ActiveValue::Set(cookie.value().to_string()),
+                expires_at: ActiveValue::Set(Self::system_time_to_utf8(cookie.expires())),
+                created_at: ActiveValue::Set(now.clone()),
+                last_access_at: ActiveValue::Set(now),
+                secure: ActiveValue::Set(cookie.secure()),
+                http_only: ActiveValue::Set(cookie.http_only()),
+                same_site: ActiveValue::Set(same_site),
+            };
 
-                let same_site = if first_same_site != second_same_site {
-                    None
-                } else {
-                    Some(first_same_site)
-                };
-
-                let now = Self::system_time_to_utf8(Some(SystemTime::now())).unwrap();
-                let key = CookieKeysActiveModel {
-                    id: ActiveValue::NotSet,
-                    path: ActiveValue::Set(response.url().path().to_string()),
-                    name: ActiveValue::Set(name.to_string()),
-                    domain: ActiveValue::Set(url.to_string()),
-                };
-                let value = CookiesActiveModel {
-                    id: ActiveValue::NotSet,
-                    key_id: ActiveValue::NotSet,
-                    value: ActiveValue::Set(value.to_string()),
-                    expires_at: ActiveValue::Set(Self::system_time_to_utf8(cookie.expires())),
-                    created_at: ActiveValue::Set(now.clone()),
-                    last_access_at: ActiveValue::Set(now),
-                    secure: ActiveValue::Set(cookie.secure()),
-                    http_only: ActiveValue::Set(cookie.http_only()),
-                    same_site: ActiveValue::Set(same_site),
-                };
-
-                self.cookie_store
-                    .set(key, value, cookie.expires().is_some())
-                    .await?;
-            }
+            self.cookie_store
+                .set(key, value, cookie.expires().is_some())
+                .await?;
         }
 
         Ok(())
     }
 
     #[tracing::instrument(skip(self, endpoint), parent = &self._session)]
-    async fn do_execute(&self, endpoint: HttpEndpoint) -> Result<Response, HttpClientError> {
-        tracing::debug!(
-            domain = ?endpoint.domain,
-            path = ?endpoint.path,
-            requires_encryption = ?endpoint.requires_encryption,
-            requires_decryption = ?endpoint.requires_decryption,
-            "do execute HTTP"
-        );
-
-        if endpoint.body.is_some()
+    async fn do_execute(&self, endpoint: &HttpEndpoint) -> Result<Response, HttpClientError> {
+        let body = endpoint.body.as_ref();
+        if body.is_some()
             && endpoint.requires_encryption
-            && self.encryption_provider.is_none()
+            && self.encryption_provider.read().is_none()
         {
-            tracing::error!("endpoint requires encryption but no encryption provider exists");
             return Err(HttpClientError::Configuration(
                 "no encryption provider".to_string(),
             ));
         }
-        if endpoint.body.is_some()
+        if body.is_some()
             && endpoint.requires_decryption
-            && self.decryption_provider.is_none()
+            && self.decryption_provider.read().is_none()
         {
-            tracing::error!("endpoint requires decryption but no decryption provider exists");
             return Err(HttpClientError::Configuration(
                 "no decryption provider".to_string(),
             ));
@@ -239,33 +291,31 @@ impl ReqwestBackend {
 
         let method = Self::convert_method(&endpoint.method);
         let url = endpoint.build_url();
-        let mut request_builder = self.client.request(method, &url);
+        let mut request_builder = self.client.load().request(method, &url);
 
-        if endpoint.headers.is_some() {
-            let headers = endpoint.headers.unwrap();
-            tracing::debug!(header_count = ?headers.len(), "configuring headers");
+        if let Some(headers) = endpoint.headers.as_ref() {
             for (key, value) in headers {
-                request_builder = request_builder.header(&key, value);
+                request_builder = request_builder.header(key, value);
             }
         }
-
-        if endpoint.user_agent.is_some() {
-            let user_agent = endpoint.user_agent.unwrap();
-            tracing::debug!(user_agent = ?user_agent, "configuring user_agent");
+        if let Some(user_agent) = endpoint.user_agent.as_ref() {
             request_builder = request_builder.header(reqwest::header::USER_AGENT, user_agent);
         }
-
-        if endpoint.content_type.is_some() {
-            let content_type = endpoint.content_type.unwrap();
-            tracing::debug!(content_type = ?content_type, "configuring content_type");
+        if let Some(content_type) = endpoint.content_type.as_ref() {
             request_builder = request_builder.header(reqwest::header::CONTENT_TYPE, content_type);
         }
 
-        if let Some(body) = endpoint.body {
-            let body = if endpoint.requires_encryption {
-                self.encryption_provider.as_ref().unwrap().encrypt(&body)?
+        if let Some(body) = body {
+            let body: Bytes = if endpoint.requires_encryption {
+                let encrypted = self
+                    .encryption_provider
+                    .read()
+                    .as_ref()
+                    .unwrap()
+                    .encrypt(body)?;
+                Bytes::from(encrypted)
             } else {
-                body
+                body.clone()
             };
             request_builder = request_builder.body(body);
         }
@@ -276,12 +326,11 @@ impl ReqwestBackend {
             .timeout(endpoint.timeout)
             .build()
             .map_err(|e| HttpClientError::Configuration(e.to_string()))?;
-        let response = self.client.execute(request).await.map_err(|e| {
+
+        let response = self.client.load().execute(request).await.map_err(|e| {
             if e.is_timeout() {
-                tracing::error!(error = %e, "execute timeout");
                 HttpClientError::Timeout(endpoint.timeout)
             } else {
-                tracing::error!(error = %e, "execute network error");
                 HttpClientError::Network(e.to_string())
             }
         })?;
@@ -290,40 +339,29 @@ impl ReqwestBackend {
 
         Ok(response)
     }
-}
 
-impl HttpClient for ReqwestBackend {
-    fn set_encryption_provider(&mut self, encryption_provider: Arc<dyn EncryptionProvider>) {
-        self.encryption_provider = Some(encryption_provider);
+    fn is_retryable(error: &HttpClientError) -> bool {
+        matches!(
+            error,
+            HttpClientError::Network(_) | HttpClientError::Timeout(_)
+        )
     }
 
-    fn set_decryption_provider(&mut self, decryption_provider: Arc<dyn DecryptionProvider>) {
-        self.decryption_provider = Some(decryption_provider);
+    fn backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
+        let exp = attempt.saturating_sub(1).min(10);
+        let millis = policy
+            .base_delay
+            .as_millis()
+            .saturating_mul(1u128 << exp)
+            .min(policy.max_delay.as_millis());
+        Duration::from_millis(millis as u64)
     }
 
-    fn remove_encryption_provider(&mut self) -> Option<Arc<dyn EncryptionProvider>> {
-        self.encryption_provider.take()
-    }
-
-    fn remove_decryption_provider(&mut self) -> Option<Arc<dyn DecryptionProvider>> {
-        self.decryption_provider.take()
-    }
-
-    #[tracing::instrument(skip(self, endpoint), parent = &self._session)]
-    async fn execute(&self, endpoint: HttpEndpoint) -> Result<HttpResponse, HttpClientError> {
-        tracing::debug!(
-            domain = ?endpoint.domain,
-            path = ?endpoint.path,
-            requires_encryption = ?endpoint.requires_encryption,
-            requires_decryption = ?endpoint.requires_decryption,
-            "executing HTTP"
-        );
-
-        let requires_decryption = endpoint.requires_decryption;
-
-        let response = self.do_execute(endpoint).await.inspect_err(|e| {
-            tracing::error!(error = %e, "execute http error");
-        })?;
+    async fn read_response_body(
+        response: Response,
+        requires_decryption: bool,
+        decryption_provider: &RwLock<Option<Arc<dyn DecryptionProvider>>>,
+    ) -> Result<HttpResponse, HttpClientError> {
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -331,42 +369,34 @@ impl HttpClient for ReqwestBackend {
             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
 
-        let mut body: Vec<u8>;
-        let content_length = response.content_length();
-        if let Some(length) = content_length {
-            tracing::debug!(content_length = ?length, "reading response stream");
-
-            let stream = response.bytes_stream();
-            let stream = stream
-                .map_err(|e| std::io::Error::new(ErrorKind::Other, e.to_string()))
-                .inspect_err(|e| {
-                    tracing::error!(error = %e, "read response stream error");
-                });
-            let async_read = stream.into_async_read();
-            let tokio_async_read = async_read.compat();
-
-            let mut reader = AsyncProgressReader::new(tokio_async_read, length, move |_, _, _| {});
-            body = Vec::with_capacity(length as usize);
-
-            tokio::io::copy(&mut reader, &mut body)
-                .await
-                .map_err(|e| HttpClientError::Network(e.to_string()))
-                .inspect_err(|e| {
-                    tracing::error!(error = %e, "copy response stream error");
-                })?;
-        } else {
-            body = response
+        let mut body: Vec<u8> = match response.content_length() {
+            Some(length) => {
+                let stream = response
+                    .bytes_stream()
+                    .map_err(|e| std::io::Error::new(ErrorKind::Other, e.to_string()));
+                let async_read = stream.into_async_read();
+                let tokio_async_read = async_read.compat();
+                let mut reader =
+                    AsyncProgressReader::new(tokio_async_read, length, move |_, _, _| {});
+                let mut buffer = Vec::with_capacity(length as usize);
+                tokio::io::copy(&mut reader, &mut buffer)
+                    .await
+                    .map_err(|e| HttpClientError::Network(e.to_string()))?;
+                buffer
+            }
+            None => response
                 .bytes()
                 .await
-                .map_err(|e| HttpClientError::Network(e.to_string()))
-                .inspect_err(|e| {
-                    tracing::error!(error = %e, "read response error");
-                })?
-                .to_vec();
-        }
+                .map_err(|e| HttpClientError::Network(e.to_string()))?
+                .to_vec(),
+        };
 
         if requires_decryption {
-            body = self.decryption_provider.as_ref().unwrap().decrypt(&body)?;
+            let provider = decryption_provider.read();
+            let provider = provider
+                .as_ref()
+                .ok_or_else(|| HttpClientError::Configuration("no decryption provider".to_string()))?;
+            body = provider.decrypt(&body)?;
         }
 
         Ok(HttpResponse {
@@ -375,23 +405,114 @@ impl HttpClient for ReqwestBackend {
             body,
         })
     }
+}
+
+impl HttpClient for ReqwestBackend {
+    fn set_encryption_provider(&mut self, encryption_provider: Arc<dyn EncryptionProvider>) {
+        *self.encryption_provider.write() = Some(encryption_provider);
+    }
+
+    fn set_decryption_provider(&mut self, decryption_provider: Arc<dyn DecryptionProvider>) {
+        *self.decryption_provider.write() = Some(decryption_provider);
+    }
+
+    fn remove_encryption_provider(&mut self) -> Option<Arc<dyn EncryptionProvider>> {
+        self.encryption_provider.write().take()
+    }
+
+    fn remove_decryption_provider(&mut self) -> Option<Arc<dyn DecryptionProvider>> {
+        self.decryption_provider.write().take()
+    }
+
+    #[tracing::instrument(skip(self, endpoint), parent = &self._session)]
+    async fn execute(&self, endpoint: HttpEndpoint) -> Result<HttpResponse, HttpClientError> {
+        let requires_decryption = endpoint.requires_decryption;
+        let policy = *self.retry_policy.read();
+        let mut last_error: Option<HttpClientError> = None;
+
+        for attempt in 0..=policy.max_retries {
+            match self.do_execute(&endpoint).await {
+                Ok(response) => {
+                    if response.status().is_server_error() && attempt < policy.max_retries {
+                        last_error = Some(HttpClientError::Network(format!(
+                            "server returned {}",
+                            response.status()
+                        )));
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            error = %last_error.as_ref().unwrap(),
+                            "server error, retrying"
+                        );
+                        tokio::time::sleep(Self::backoff(&policy, attempt + 1)).await;
+                        continue;
+                    }
+                    return Self::read_response_body(
+                        response,
+                        requires_decryption,
+                        &self.decryption_provider,
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    if !Self::is_retryable(&error) || attempt == policy.max_retries {
+                        return Err(error);
+                    }
+                    tracing::warn!(attempt = attempt + 1, error = %error, "retrying request");
+                    last_error = Some(error);
+                    tokio::time::sleep(Self::backoff(&policy, attempt + 1)).await;
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            HttpClientError::Network("request failed after retries".to_string())
+        }))
+    }
 
     #[tracing::instrument(skip(self, endpoint), parent = &self._session)]
     async fn execute_stream(
         &self,
         endpoint: HttpEndpoint,
     ) -> Result<HttpStreamResponse, HttpClientError> {
-        tracing::debug!(
-            domain = ?endpoint.domain,
-            path = ?endpoint.path,
-            requires_encryption = ?endpoint.requires_encryption,
-            requires_decryption = ?endpoint.requires_decryption,
-            "executing HTTP"
-        );
+        let policy = *self.retry_policy.read();
+        let mut last_error: Option<HttpClientError> = None;
 
-        let response = self.do_execute(endpoint).await.inspect_err(|e| {
-            tracing::error!(error = %e, "execute http error");
+        let mut response: Option<Response> = None;
+        for attempt in 0..=policy.max_retries {
+            match self.do_execute(&endpoint).await {
+                Ok(resp) => {
+                    if resp.status().is_server_error() && attempt < policy.max_retries {
+                        last_error = Some(HttpClientError::Network(format!(
+                            "server returned {}",
+                            resp.status()
+                        )));
+                        tracing::warn!(
+                            attempt = attempt + 1,
+                            error = %last_error.as_ref().unwrap(),
+                            "server error, retrying stream"
+                        );
+                        tokio::time::sleep(Self::backoff(&policy, attempt + 1)).await;
+                        continue;
+                    }
+                    response = Some(resp);
+                    break;
+                }
+                Err(error) => {
+                    if !Self::is_retryable(&error) || attempt == policy.max_retries {
+                        return Err(error);
+                    }
+                    tracing::warn!(attempt = attempt + 1, error = %error, "retrying stream request");
+                    last_error = Some(error);
+                    tokio::time::sleep(Self::backoff(&policy, attempt + 1)).await;
+                }
+            }
+        }
+
+        let response = response.ok_or_else(|| {
+            last_error
+                .unwrap_or_else(|| HttpClientError::Network("stream request failed".to_string()))
         })?;
+
         let status = response.status().as_u16();
         let headers: Vec<(String, String)> = response
             .headers()
@@ -405,26 +526,13 @@ impl HttpClient for ReqwestBackend {
             .map_err(|e| HttpClientError::Network(e.to_string()))
             .inspect_err(|e| {
                 tracing::error!(error = %e, "read response stream error");
-            })
-            .on_complete(move || {});
-
-        if content_length.is_some() {
-            tracing::debug!(content_length = ?content_length, "preparing response stream");
-            let stream = Box::pin(stream);
-            return Ok(HttpStreamResponse {
-                status,
-                headers,
-                content_length,
-                stream,
             });
-        }
 
-        let stream = Box::pin(stream);
         Ok(HttpStreamResponse {
             status,
             headers,
             content_length,
-            stream,
+            stream: Box::pin(stream),
         })
     }
 }

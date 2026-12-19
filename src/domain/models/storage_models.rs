@@ -30,13 +30,13 @@ pub enum StorageError {
     Timeout(String),
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub enum WriteMode {
     Cover,
     Append,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub enum EnsureMode {
     Flush,
     SyncData,

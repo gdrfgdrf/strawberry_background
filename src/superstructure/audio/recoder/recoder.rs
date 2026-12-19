@@ -2,7 +2,7 @@ use crate::domain::models::audio_models::{AudioError, AudioRecordSource};
 use crate::domain::traits::audio_traits::AudioRecorderBackend;
 #[cfg(target_os = "android")]
 use android_media::{AudioEncoding, AudioMicrophone, ChannelInConfig, SampleRate};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use audio_recorder_rs::Recorder;
 use cpal::Device;
 use cpal::traits::HostTrait;

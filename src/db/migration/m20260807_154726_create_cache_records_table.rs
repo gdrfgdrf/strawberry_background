@@ -21,6 +21,8 @@ impl MigrationTrait for Migration {
                     .col(text("filename").unique_key())
                     .col(text("sentence"))
                     .col(big_integer("channel_id"))
+                    .col(boolean("compressed"))
+                    .col(big_integer_null("original_size"))
                     .foreign_key(
                         ForeignKey::create()
                             .name("cache_records_to_cache_channels")

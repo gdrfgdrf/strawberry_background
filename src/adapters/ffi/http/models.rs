@@ -60,7 +60,7 @@ impl Into<HttpEndpoint> for FfiHttpEndpoint {
         HttpEndpoint {
             path: self.path,
             domain: self.domain,
-            body: self.body,
+            body: self.body.map(Bytes::from),
             timeout: Duration::from_millis(self.timeout_millis),
             headers: self.headers,
             path_params: self.path_params,

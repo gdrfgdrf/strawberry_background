@@ -20,9 +20,9 @@ pub trait HttpClient {
 }
 
 pub trait EncryptionProvider: Send + Sync + 'static {
-    fn encrypt(&self, bytes: &Vec<u8>) -> Result<Vec<u8>, HttpClientError>;
+    fn encrypt(&self, bytes: &[u8]) -> Result<Vec<u8>, HttpClientError>;
 }
 
 pub trait DecryptionProvider: Send + Sync + 'static {
-    fn decrypt(&self, bytes: &Vec<u8>) -> Result<Vec<u8>, HttpClientError>;
+    fn decrypt(&self, bytes: &[u8]) -> Result<Vec<u8>, HttpClientError>;
 }

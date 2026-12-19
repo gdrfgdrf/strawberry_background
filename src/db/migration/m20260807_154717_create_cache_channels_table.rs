@@ -19,6 +19,7 @@ impl MigrationTrait for Migration {
                     .col(big_integer("id").primary_key().auto_increment())
                     .col(text("name").unique_key())
                     .col(text_null("extension"))
+                    .col(integer("file_type"))
                     .to_owned(),
             )
             .await

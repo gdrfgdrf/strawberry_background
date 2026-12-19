@@ -141,6 +141,20 @@ impl CacheService {
         Ok(model)
     }
 
+    pub async fn update_record(
+        active_model: CacheRecordsActiveModel,
+    ) -> Result<CacheRecordsModel, DatabaseError> {
+        let db = DB.read().await;
+        if db.is_none() {
+            return Err(DatabaseError::NotInitialized);
+        }
+        let db = db.as_ref().unwrap();
+        let transaction = db.begin().await?;
+        let model = active_model.update(&transaction).await?;
+        transaction.commit().await?;
+        Ok(model)
+    }
+
     pub async fn insert_records(
         active_models: Vec<CacheRecordsActiveModel>,
     ) -> Result<(), DatabaseError> {
