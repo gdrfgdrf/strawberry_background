@@ -17,6 +17,12 @@ pub use super::cookies::Entity as Cookies;
 pub use super::cookies::Model as CookiesModel;
 pub use super::cookies::ActiveModel as CookiesActiveModel;
 pub use super::cookies::Column as CookiesColumn;
+pub use super::cookies::SameSite as DbSameSite;
+
+pub use super::cookie_metas::Entity as CookieMetas;
+pub use super::cookie_metas::Model as CookieMetasModel;
+pub use super::cookie_metas::ActiveModel as CookieMetasActiveModel;
+pub use super::cookie_metas::Column as CookieMetasColumn;
 
 pub use super::downloader_records::Entity as DownloaderRecords;
 pub use super::downloader_records::Model as DownloaderRecordsModel;

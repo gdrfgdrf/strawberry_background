@@ -1,8 +1,6 @@
 pub mod adapters;
 pub mod domain;
 pub mod infrastructure;
-pub mod rkv;
-pub mod rkyv;
 pub mod service;
 pub mod superstructure;
 pub mod utils;

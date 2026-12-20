@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
-use crate::db::models::preclude::{CookieKeysActiveModel, CookieKeysModel, CookiesActiveModel, CookiesModel};
+use crate::domain::models::cookie_models::Cookie;
 use crate::domain::traits::http_traits::{DecryptionProvider, EncryptionProvider};
 
 pub struct RuntimeConfig {
@@ -24,7 +24,17 @@ pub struct HttpConfig {
 
 #[derive(Debug, Clone)]
 pub struct CookieConfig {
-    pub initial_cookies: Option<Vec<(CookieKeysActiveModel, CookiesActiveModel)>>
+    pub encryption_key: Option<[u8; 32]>,
+    pub initial_cookies: Option<Vec<Cookie>>,
+}
+
+impl Default for CookieConfig {
+    fn default() -> Self {
+        Self {
+            encryption_key: None,
+            initial_cookies: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

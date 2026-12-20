@@ -27,29 +27,14 @@ pub fn create_service_exporter_with_tokio_runtime(
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::models::coordinator_models::{
-        CategorizerError, CoordinatorConfiguration, Identifier, Request,
-        RunnerConfiguration, RunnerError, RunnerSnapshot, RunnerStatus,
-    };
-    use crate::domain::models::http_models::{HttpEndpoint, HttpMethod};
-    use crate::domain::models::storage_models::{EnsureMode, ReadFile, WriteFile, WriteMode};
-    use crate::domain::traits::coordinator_traits::{
-        Categorizer, Coordinator, Runner, RunnerWatcher,
-    };
-    use crate::rkv::rkv_impl::initialize_rkv;
     use crate::service::config::{
         CookieConfig, HttpConfig, RuntimeConfig,
     };
     use crate::service::service_exporter::create_service_exporter_with_tokio_runtime;
     use crate::service::service_runtime::ServiceRuntime;
-    // use crate::superstructure::coordinator::coordinator::DefaultCoordinator;
-    // use crate::superstructure::coordinator::registry::RunnerRegistry;
-    use parking_lot::Mutex;
     use std::sync::Arc;
-    use std::thread::sleep;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
     use tokio::runtime::Runtime;
-    use tokio_util::sync::CancellationToken;
 
     macro_rules! await_test {
         ($e:expr) => {
@@ -58,7 +43,6 @@ mod tests {
     }
 
     fn initialize_runtime() -> Arc<ServiceRuntime> {
-        initialize_rkv("databases".into());
         let runtime = Runtime::new().unwrap();
 
         let service_exporter = create_service_exporter_with_tokio_runtime(
@@ -76,9 +60,7 @@ mod tests {
                     tls_danger_accept_invalid_certs: false,
                     tls_danger_accept_invalid_hostnames: false,
                 }),
-                cookie: Some(CookieConfig {
-                    initial_cookies: None,
-                }),
+                cookie: Some(CookieConfig::default()),
             },
             Arc::new(runtime),
         )

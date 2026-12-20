@@ -1,20 +1,19 @@
-use std::any::Any;
-use std::sync::Arc;
-use crate::db::models::preclude::{CookieKeysActiveModel, CookieKeysModel, CookiesActiveModel, CookiesModel};
-use crate::domain::models::cookie_models::CookieError;
+use crate::domain::models::cookie_models::{Cookie, CookieError, CookieKey};
 
-pub trait CookieStore {
-    async fn get(&self, key: &CookieKeysModel) -> Result<Option<CookiesModel>, CookieError>;
+pub trait CookieStore: Send + Sync {
+    async fn get(&self, key: &CookieKey) -> Result<Option<Cookie>, CookieError>;
 
-    async fn set(&self, key: CookieKeysActiveModel, cookie: CookiesActiveModel, persistent: bool) -> Result<(), CookieError>;
+    async fn set(&self, cookie: Cookie) -> Result<(), CookieError>;
 
-    async fn remove(&self, key: &CookieKeysModel) -> Result<(), CookieError>;
+    async fn remove(&self, key: &CookieKey) -> Result<(), CookieError>;
 
-    async fn get_for_domain(&self, domain: &str) -> Result<Vec<(CookieKeysModel, CookiesModel)>, CookieError>;
+    async fn get_for_domain(&self, domain: &str) -> Result<Vec<Cookie>, CookieError>;
 
-    async fn get_for_url(&self, url: &str) -> Result<Vec<(CookieKeysModel, CookiesModel)>, CookieError>;
+    async fn get_for_url(&self, url: &str) -> Result<Vec<Cookie>, CookieError>;
 
     async fn clear_all(&self) -> Result<(), CookieError>;
+
+    async fn clear_expired(&self) -> Result<(), CookieError>;
 
     async fn persist(&self) -> Result<(), CookieError>;
 

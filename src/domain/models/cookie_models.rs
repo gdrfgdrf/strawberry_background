@@ -1,33 +1,38 @@
-use std::time::SystemTime;
-use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CookieKey {
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+}
 
-// #[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
-// pub struct CookieKey {
-//     pub domain: String,
-//     pub path: String,
-//     pub name: String,
-// }
-// 
-// #[derive(Debug, Clone, Serialize, Deserialize)]
-// pub struct Cookie {
-//     pub key: CookieKey,
-//     pub value: String,
-//     pub expires: Option<SystemTime>,
-//     pub creation_time: SystemTime,
-//     pub last_access_time: SystemTime,
-//     pub secure: bool,
-//     pub http_only: bool,
-//     pub same_site: Option<SameSite>,
-//     pub persistent: bool,
-// }
-// 
-// #[derive(Debug, Clone, Serialize, Deserialize)]
-// #[derive(PartialEq)]
-// pub enum SameSite {
-//     Strict,
-//     Lax,
-//     None,
-// }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cookie {
+    pub key: CookieKey,
+    pub value: String,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub last_access_at: i64,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<SameSite>,
+}
+
+impl Cookie {
+    pub fn is_session(&self) -> bool {
+        self.expires_at.is_none()
+    }
+
+    pub fn is_expired(&self, now: i64) -> bool {
+        matches!(self.expires_at, Some(expires_at) if now > expires_at)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CookieError {
@@ -37,68 +42,10 @@ pub enum CookieError {
     Storage(String),
     #[error("Serialization error: {0}")]
     Serialization(String),
+    #[error("Crypto error: {0}")]
+    Crypto(String),
     #[error("IO error: {0}")]
     IO(String),
     #[error("Timeout error: {0}")]
-    Timeout(String)
+    Timeout(String),
 }
-
-// impl Cookie {
-//     pub fn new(
-//         domain: String,
-//         path: String,
-//         name: String,
-//         value: String,
-//         expires: Option<SystemTime>,
-//         secure: bool,
-//         http_only: bool,
-//         same_site: Option<SameSite>,
-//     ) -> Self {
-//         let now = SystemTime::now();
-//         Self {
-//             key: CookieKey { domain, path, name },
-//             value,
-//             expires,
-//             creation_time: now,
-//             last_access_time: now,
-//             secure,
-//             http_only,
-//             same_site,
-//             persistent: expires.is_some(),
-//         }
-//     }
-//     
-//     pub fn new_without_expires(
-//         domain: String,
-//         path: String,
-//         name: String,
-//         value: String,
-//         secure: bool,
-//         http_only: bool,
-//         same_site: Option<SameSite>,
-//     ) -> Self {
-//         let now = SystemTime::now();
-//         Self {
-//             key: CookieKey { domain, path, name },
-//             value,
-//             expires: None,
-//             creation_time: now,
-//             last_access_time: now,
-//             secure,
-//             http_only,
-//             same_site,
-//             persistent: false,
-//         }
-//     }
-// 
-//     pub fn is_expired(&self) -> bool {
-//         match self.expires {
-//             Some(expires) => SystemTime::now() > expires,
-//             None => false,
-//         }
-//     }
-// 
-//     pub fn matches_url(&self, url: &str) -> bool {
-//         url.contains(&self.key.domain)
-//     }
-// }

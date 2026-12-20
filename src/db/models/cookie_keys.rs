@@ -6,12 +6,12 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
-    #[sea_orm(column_type = "Text", unique_key = "keys")]
-    pub path: String,
-    #[sea_orm(column_type = "Text", unique_key = "keys")]
-    pub name: String,
-    #[sea_orm(column_type = "Text", unique_key = "keys")]
+    #[sea_orm(column_type = "Text", unique_key = "cookie_keys_unique")]
     pub domain: String,
+    #[sea_orm(column_type = "Text", unique_key = "cookie_keys_unique")]
+    pub path: String,
+    #[sea_orm(column_type = "Text", unique_key = "cookie_keys_unique")]
+    pub name: String,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

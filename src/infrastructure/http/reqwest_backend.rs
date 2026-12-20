@@ -1,5 +1,4 @@
-use crate::db::models::cookies::SameSite;
-use crate::db::models::preclude::{CookieKeysActiveModel, CookiesActiveModel};
+use crate::domain::models::cookie_models::{Cookie, CookieKey, SameSite};
 use crate::domain::models::http_models::{
     HttpClientError, HttpEndpoint, HttpMethod, HttpResponse, HttpStreamResponse,
 };
@@ -8,13 +7,13 @@ use crate::domain::traits::http_traits::{DecryptionProvider, EncryptionProvider,
 use crate::infrastructure::http::cookie_backend::DatabaseCookieStore;
 use crate::service::config::HttpConfig;
 use crate::utils::progress_reader::AsyncProgressReader;
+use crate::utils::url_component::extract_domain;
 use arc_swap::ArcSwap;
 use bytes::Bytes;
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::Utc;
 use futures_util::TryStreamExt;
 use parking_lot::RwLock;
 use reqwest::{Client, Method, Proxy, Response, Url};
-use sea_orm::ActiveValue;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -190,9 +189,10 @@ impl ReqwestBackend {
         }
     }
 
-    fn system_time_to_utf8(system_time: Option<SystemTime>) -> Option<DateTime<FixedOffset>> {
-        let utc: DateTime<Utc> = system_time?.into();
-        Some(utc.with_timezone(&FixedOffset::east_opt(8 * 3600)?))
+    fn system_time_to_unix(system_time: Option<SystemTime>) -> Option<i64> {
+        let system_time = system_time?;
+        let duration = system_time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        Some(duration.as_secs() as i64)
     }
 
     #[tracing::instrument(skip(self, request_builder), parent = &self._session)]
@@ -208,7 +208,7 @@ impl ReqwestBackend {
 
         let cookie_header: String = cookies
             .iter()
-            .map(|(key, value)| format!("{}={}", key.name, value.value))
+            .map(|cookie| format!("{}={}", cookie.key.name, cookie.value))
             .collect::<Vec<_>>()
             .join("; ");
 
@@ -241,29 +241,36 @@ impl ReqwestBackend {
             };
             let same_site = (first_same_site == second_same_site).then_some(first_same_site);
 
-            let now = Self::system_time_to_utf8(Some(SystemTime::now()))
-                .ok_or_else(|| HttpClientError::Configuration("invalid timestamp".to_string()))?;
-            let key = CookieKeysActiveModel {
-                id: ActiveValue::NotSet,
-                path: ActiveValue::Set(response.url().path().to_string()),
-                name: ActiveValue::Set(cookie.name().to_string()),
-                domain: ActiveValue::Set(host.clone()),
+            let now = Utc::now().timestamp();
+            let domain = match cookie.domain() {
+                Some(domain) => domain.to_string(),
+                None => extract_domain(&host).unwrap_or_else(|_| host.clone()),
             };
-            let value = CookiesActiveModel {
-                id: ActiveValue::NotSet,
-                key_id: ActiveValue::NotSet,
-                value: ActiveValue::Set(cookie.value().to_string()),
-                expires_at: ActiveValue::Set(Self::system_time_to_utf8(cookie.expires())),
-                created_at: ActiveValue::Set(now.clone()),
-                last_access_at: ActiveValue::Set(now),
-                secure: ActiveValue::Set(cookie.secure()),
-                http_only: ActiveValue::Set(cookie.http_only()),
-                same_site: ActiveValue::Set(same_site),
+            let path = cookie.path().map(|path| path.to_string()).unwrap_or_else(|| {
+                let path = response.url().path();
+                if path.is_empty() {
+                    "/".to_string()
+                } else {
+                    path.to_string()
+                }
+            });
+
+            let cookie = Cookie {
+                key: CookieKey {
+                    domain,
+                    path,
+                    name: cookie.name().to_string(),
+                },
+                value: cookie.value().to_string(),
+                expires_at: Self::system_time_to_unix(cookie.expires()),
+                created_at: now,
+                last_access_at: now,
+                secure: cookie.secure(),
+                http_only: cookie.http_only(),
+                same_site,
             };
 
-            self.cookie_store
-                .set(key, value, cookie.expires().is_some())
-                .await?;
+            self.cookie_store.set(cookie).await?;
         }
 
         Ok(())

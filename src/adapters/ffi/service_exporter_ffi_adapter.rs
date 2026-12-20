@@ -4,7 +4,6 @@ use crate::service::service_runtime::{InitError, ServiceRuntime};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
-use crate::domain::traits::monitor_traits::Monitor;
 
 pub struct ServiceExporterFfiAdapter {
     runtime: Arc<ServiceRuntime>,

@@ -1,4 +1,3 @@
-use sea_orm::Schema;
 use sea_orm_migration::{prelude::*, schema::*};
 
 pub struct Migration;
@@ -18,15 +17,15 @@ impl MigrationTrait for Migration {
                     .table("cookie_keys")
                     .if_not_exists()
                     .col(big_integer("id").primary_key().auto_increment())
+                    .col(text("domain"))
                     .col(text("path"))
                     .col(text("name"))
-                    .col(text("domain"))
                     .index(
                         Index::create()
-                            .name("keys")
+                            .name("cookie_keys_unique")
+                            .col("domain")
                             .col("path")
                             .col("name")
-                            .col("domain")
                             .unique(),
                     )
                     .to_owned(),
