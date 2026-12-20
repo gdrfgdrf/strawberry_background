@@ -1,20 +1,4 @@
-use rkyv::{Archive, Deserialize, Serialize, bytecheck::CheckBytes};
 use tokio::sync::watch;
-
-#[derive(Archive, Deserialize, Serialize, Debug, PartialEq, CheckBytes)]
-pub struct CacheChannel {
-    pub name: String,
-    pub extension: Option<String>,
-    pub records: Vec<CacheRecord>,
-}
-
-#[derive(Archive, Deserialize, Serialize, Debug, PartialEq, CheckBytes, Clone)]
-pub struct CacheRecord {
-    pub tag: String,
-    pub filename: String,
-    pub size: usize,
-    pub sentence: String
-}
 
 #[derive(Clone)]
 pub struct WriteCompletion {

@@ -223,7 +223,9 @@ pub fn run_custom_visualizer<const C: usize>(
         FrameReader::<C>::new_with_config(reader_config, move || Some(Arc::clone(&tap_reader)));
     let mut analyzer = None::<CustomSpectrumAnalyzer>;
     let mut last_sample_rate = 0;
-    reader.run(move |batch, channels, sample_rate| {
+    reader.run(move |batch| {
+        let channels = batch.channels;
+        let sample_rate = batch.sample_rate_hz;
         if channels != C {
             return;
         }
@@ -240,7 +242,7 @@ pub fn run_custom_visualizer<const C: usize>(
             last_sample_rate = sample_rate;
         }
         if let Some(analyzer_ref) = &mut analyzer {
-            if let Some(channel_bins) = analyzer_ref.feed_samples(batch, channels) {
+            if let Some(channel_bins) = analyzer_ref.feed_samples(batch.frames, channels) {
                 let channel_datas = channel_bins
                     .into_iter()
                     .map(|bins| FftChannelData { datas: bins })

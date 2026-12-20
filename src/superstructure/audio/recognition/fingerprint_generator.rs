@@ -2,8 +2,9 @@ use std::io::Write;
 use std::sync::OnceLock;
 
 use aes::Aes128;
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::cipher::array::Array;
+use aes::cipher::consts::U16;
+use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use flate2::{Compression, write::ZlibEncoder};
 use realfft::RealFftPlanner;
@@ -114,7 +115,7 @@ fn stft_power(samples: &[f32]) -> Result<Vec<Vec<f32>>, String> {
     let mut planner = RealFftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(WINDOW_SIZE);
     let mut scratch = fft.make_scratch_vec();
-    let mut output = fft.make_output_vec(); // length = BIN_COUNT
+    let mut output = fft.make_output_vec();
     let mut input = vec![0.0f32; WINDOW_SIZE];
 
     let mut frames = Vec::with_capacity(frame_count);
@@ -419,7 +420,7 @@ fn encrypt_raw_fingerprint(raw: &[u8]) -> Result<Vec<u8>, String> {
 
     let cipher = Aes128::new_from_slice(AES_KEY).map_err(|e| e.to_string())?;
     for chunk in encrypted.chunks_exact_mut(16) {
-        let block = GenericArray::from_mut_slice(chunk);
+        let block: &mut Array<u8, U16> = chunk.try_into().expect("chunk length must be 16 bytes");
         cipher.encrypt_block(block);
     }
 
