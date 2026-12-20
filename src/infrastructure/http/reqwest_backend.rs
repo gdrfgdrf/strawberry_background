@@ -211,6 +211,7 @@ impl ReqwestBackend {
             .map(|cookie| format!("{}={}", cookie.key.name, cookie.value))
             .collect::<Vec<_>>()
             .join("; ");
+        println!("injected, url: {}, cookies: {}", url, cookie_header);
 
         Ok(request_builder.header(
             reqwest::header::COOKIE,
