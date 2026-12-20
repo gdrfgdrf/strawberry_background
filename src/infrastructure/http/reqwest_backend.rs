@@ -224,9 +224,11 @@ impl ReqwestBackend {
 
     #[tracing::instrument(skip(self, response), parent = &self._session)]
     async fn extract_cookies(&self, response: &Response) -> Result<(), HttpClientError> {
+        println!("extracting");
         let Some(host) = response.url().host_str() else {
             return Ok(());
         };
+        println!("extracting, host: {}", host);
         let host = host.to_string();
 
         for cookie in response.cookies() {
@@ -255,6 +257,7 @@ impl ReqwestBackend {
                     path.to_string()
                 }
             });
+            println!("extracting, domain: {}, path: {}, name: {}, value: {}", domain, path, cookie.name(), cookie.value());
 
             let cookie = Cookie {
                 key: CookieKey {

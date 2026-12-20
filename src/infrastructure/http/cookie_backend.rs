@@ -165,6 +165,7 @@ impl CookieStore for DatabaseCookieStore {
 
     #[tracing::instrument(skip(self, cookie), parent = &self._session)]
     async fn set(&self, cookie: Cookie) -> Result<(), CookieError> {
+        println!("setting, value: {}", cookie.value);
         let encrypted = self.crypto.encrypt(cookie.value.as_bytes())?;
 
         let key = CookieKeysActiveModel {
@@ -185,6 +186,7 @@ impl CookieStore for DatabaseCookieStore {
             same_site: ActiveValue::Set(cookie.same_site.map(to_db_same_site)),
         };
 
+        println!("setting, upserting");
         CookieService::upsert_cookie(key, value)
             .await
             .map_err(|e| CookieError::ErrorForward(e.to_string()))?;
