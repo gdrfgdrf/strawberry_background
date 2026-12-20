@@ -229,7 +229,7 @@ impl CookieService {
         let db = db.as_ref().unwrap();
 
         let expired = Cookies::find()
-            .filter(CookiesColumn::ExpiresAt.lte(now))
+            .filter(CookiesColumn::ExpiresAt.lt(now))
             .all(db)
             .await?;
         let key_ids = expired

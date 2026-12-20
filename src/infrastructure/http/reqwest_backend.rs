@@ -211,7 +211,6 @@ impl ReqwestBackend {
             .map(|cookie| format!("{}={}", cookie.key.name, cookie.value))
             .collect::<Vec<_>>()
             .join("; ");
-        println!("injected, url: {}, cookies: {}", url, cookie_header);
 
         Ok(request_builder.header(
             reqwest::header::COOKIE,
@@ -224,11 +223,9 @@ impl ReqwestBackend {
 
     #[tracing::instrument(skip(self, response), parent = &self._session)]
     async fn extract_cookies(&self, response: &Response) -> Result<(), HttpClientError> {
-        println!("extracting");
         let Some(host) = response.url().host_str() else {
             return Ok(());
         };
-        println!("extracting, host: {}", host);
         let host = host.to_string();
 
         for cookie in response.cookies() {
@@ -257,7 +254,6 @@ impl ReqwestBackend {
                     path.to_string()
                 }
             });
-            println!("extracting, domain: {}, path: {}, name: {}, value: {}", domain, path, cookie.name(), cookie.value());
 
             let cookie = Cookie {
                 key: CookieKey {
@@ -266,7 +262,8 @@ impl ReqwestBackend {
                     name: cookie.name().to_string(),
                 },
                 value: cookie.value().to_string(),
-                expires_at: Self::system_time_to_unix(cookie.expires()),
+                expires_at: Self::system_time_to_unix(cookie.expires())
+                    .or_else(|| cookie.max_age().map(|d| now + d.as_secs() as i64)),
                 created_at: now,
                 last_access_at: now,
                 secure: cookie.secure(),

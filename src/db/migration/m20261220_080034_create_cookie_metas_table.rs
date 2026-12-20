@@ -4,7 +4,7 @@ pub struct Migration;
 
 impl MigrationName for Migration {
     fn name(&self) -> &str {
-        "m20260814_070046_create_cookie_metas_table"
+        "m20261220_080034_create_cookie_metas_table"
     }
 }
 

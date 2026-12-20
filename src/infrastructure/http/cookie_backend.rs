@@ -92,11 +92,8 @@ impl DatabaseCookieStore {
     }
 
     fn domain_matches(cookie_domain: &str, host: &str) -> bool {
-        if let Some(stripped) = cookie_domain.strip_prefix('.') {
-            host == stripped || host.ends_with(&format!(".{stripped}"))
-        } else {
-            host == cookie_domain
-        }
+        let cookie_domain = cookie_domain.strip_prefix('.').unwrap_or(cookie_domain);
+        host == cookie_domain || host.ends_with(&format!(".{cookie_domain}"))
     }
 
     fn path_matches(cookie_path: &str, request_path: &str) -> bool {
@@ -165,7 +162,6 @@ impl CookieStore for DatabaseCookieStore {
 
     #[tracing::instrument(skip(self, cookie), parent = &self._session)]
     async fn set(&self, cookie: Cookie) -> Result<(), CookieError> {
-        println!("setting, value: {}", cookie.value);
         let encrypted = self.crypto.encrypt(cookie.value.as_bytes())?;
 
         let key = CookieKeysActiveModel {
@@ -186,7 +182,6 @@ impl CookieStore for DatabaseCookieStore {
             same_site: ActiveValue::Set(cookie.same_site.map(to_db_same_site)),
         };
 
-        println!("setting, upserting");
         CookieService::upsert_cookie(key, value)
             .await
             .map_err(|e| CookieError::ErrorForward(e.to_string()))?;

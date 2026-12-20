@@ -56,6 +56,7 @@ async-compression = { version = "0.4", features = ["tokio", "gzip"] }
 
 [dev-dependencies]
 tokio-test = "*"
+tokio = { version = "1.54.2", features = ["full"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
