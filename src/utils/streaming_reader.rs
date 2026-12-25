@@ -2,6 +2,7 @@ use parking_lot::{Condvar, Mutex};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 pub const SHARED_BUFFER_INITIAL_CAPACITY: usize = 1024 * 64;
 
@@ -11,9 +12,29 @@ pub struct SharedBuffer {
     pub eof: Mutex<bool>,
     pub condvar: Condvar,
     pub length: Mutex<Option<u64>>,
+    cancellation: CancellationToken,
 }
 
 impl SharedBuffer {
+    pub fn new() -> Self {
+        Self {
+            data: Mutex::new(Vec::with_capacity(SHARED_BUFFER_INITIAL_CAPACITY)),
+            eof: Mutex::new(false),
+            condvar: Condvar::new(),
+            length: Mutex::new(None),
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+        self.condvar.notify_all();
+    }
+
     pub fn reserve(&self, expected_total_size: usize) {
         let mut data = self.data.lock();
         let additional = expected_total_size.saturating_sub(data.len());
@@ -23,6 +44,12 @@ impl SharedBuffer {
     pub fn reset(&self) {
         let mut data = self.data.lock();
         *data = Vec::with_capacity(SHARED_BUFFER_INITIAL_CAPACITY);
+    }
+}
+
+impl Default for SharedBuffer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -57,8 +84,12 @@ impl StreamingReader {
     pub fn wait_for_data(&mut self, min_bytes: usize) -> io::Result<()> {
         let mut data = self.shared.data.lock();
         while data.len() < min_bytes {
-            // `parking_lot::Condvar::wait` 会在等待期间释放 data 锁并在醒来后重新持有。
-            // 这里先把 eof 读出来，避免在持有 data 锁的表达式里再嵌套获取第二把锁。
+            if self.shared.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "buffer cancelled",
+                ));
+            }
             if *self.shared.eof.lock() {
                 break;
             }
@@ -85,6 +116,12 @@ impl Read for StreamingReader {
                 buf[..len].copy_from_slice(&available[..len]);
                 self.pos += len;
                 return Ok(len);
+            }
+            if self.shared.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "buffer cancelled",
+                ));
             }
             if !self.shared.eof.lock().deref() {
                 self.shared.condvar.wait(&mut data);

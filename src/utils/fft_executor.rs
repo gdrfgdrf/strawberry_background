@@ -8,6 +8,7 @@ use tokio::runtime::Runtime;
 use tokio::sync;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::WatchStream;
+use tokio_util::sync::CancellationToken;
 
 pub struct FftExecutor {
     tokio_runtime: Arc<Runtime>,
@@ -15,6 +16,7 @@ pub struct FftExecutor {
     tap_reader: Arc<TapReader>,
     fft_sender: Arc<sync::watch::Sender<FftData>>,
     fft_thread_handle: Mutex<Option<JoinHandle<()>>>,
+    cancellation: Mutex<CancellationToken>,
 }
 
 impl FftExecutor {
@@ -30,6 +32,7 @@ impl FftExecutor {
             tap_reader,
             fft_sender,
             fft_thread_handle: Mutex::new(None),
+            cancellation: Mutex::new(CancellationToken::new()),
         }
     }
 
@@ -37,30 +40,31 @@ impl FftExecutor {
         let receiver = self.fft_sender.subscribe();
         Ok(WatchStream::new(receiver))
     }
-
-    pub fn abort(&self) {
-        let mut handle = self.fft_thread_handle.lock();
-        if let Some(handle) = handle.take() {
-            handle.abort();
-        }
+    
+    pub fn request_stop(&self) -> Option<JoinHandle<()>> {
+        self.cancellation.lock().cancel();
+        self.fft_thread_handle.lock().take()
     }
 
     pub fn run(&self) {
-        let mut handle = self.fft_thread_handle.lock();
-        if let Some(handle) = handle.take() {
-            handle.abort();
+        if let Some(previous) = self.request_stop() {
+            previous.abort();
         }
 
-        let cloned_num_bands = self.num_bands.clone();
+        let cancellation = CancellationToken::new();
+        *self.cancellation.lock() = cancellation.clone();
+
+        let cloned_num_bands = self.num_bands;
         let cloned_tap_reader = self.tap_reader.clone();
         let cloned_sender = self.fft_sender.clone();
-        *handle = Some(self.tokio_runtime.spawn_blocking(move || {
+        *self.fft_thread_handle.lock() = Some(self.tokio_runtime.spawn_blocking(move || {
             run_custom_visualizer(
                 cloned_tap_reader,
                 4096,
                 cloned_num_bands,
                 false,
                 cloned_sender,
+                cancellation,
             );
         }));
     }
@@ -68,6 +72,9 @@ impl FftExecutor {
 
 impl Drop for FftExecutor {
     fn drop(&mut self) {
-        self.abort()
+        self.cancellation.lock().cancel();
+        if let Some(handle) = self.fft_thread_handle.get_mut().take() {
+            handle.abort();
+        }
     }
 }

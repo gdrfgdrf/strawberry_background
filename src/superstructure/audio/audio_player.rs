@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Level;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const POSITION_PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
 pub struct RodioEngine {
     handle: RwLock<Option<MixerDeviceSink>>,
@@ -145,6 +146,7 @@ impl AudioEngine for RodioEngine {
         let cloned_cancellation_token = cancellation_token;
         std::thread::spawn(move || {
             let mut last_sent_status: Option<AudioEngineStatus> = None;
+            let mut last_published_position: Option<Duration> = None;
 
             loop {
                 if cloned_cancellation_token.is_cancelled() {
@@ -167,7 +169,19 @@ impl AudioEngine for RodioEngine {
                 }
 
                 if status == AudioEngineStatus::Playing {
-                    let _ = position_sender.send(player.get_pos());
+                    let pos = player.get_pos();
+                    let due = match last_published_position {
+                        Some(last) => {
+                            pos < last || pos.saturating_sub(last) >= POSITION_PUBLISH_INTERVAL
+                        }
+                        None => true,
+                    };
+                    if due {
+                        last_published_position = Some(pos);
+                        let _ = position_sender.send(pos);
+                    }
+                } else {
+                    last_published_position = None;
                 }
 
                 sleep(POLL_INTERVAL)
@@ -336,8 +350,6 @@ mod tests {
     use crate::superstructure::audio::audio_player::RodioEngine;
     use crate::utils::streaming_reader::{SharedBuffer, StreamingReader};
     use futures_util::StreamExt;
-    use parking_lot::Condvar;
-    use parking_lot::lock_api::Mutex;
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
     use std::sync::Arc;
@@ -356,12 +368,7 @@ mod tests {
         let engine = RodioEngine::new();
         engine.init().unwrap();
 
-        let shared_buffer = Arc::new(SharedBuffer {
-            data: Mutex::new(Vec::with_capacity(1024 * 64)),
-            eof: Mutex::new(false),
-            condvar: Condvar::new(),
-            length: Mutex::new(None),
-        });
+        let shared_buffer = Arc::new(SharedBuffer::new());
         let cloned_shared_buffer = shared_buffer.clone();
         thread::spawn(move || {
             let url = "https://samplelib.com/mp3/sample-10s.mp3";

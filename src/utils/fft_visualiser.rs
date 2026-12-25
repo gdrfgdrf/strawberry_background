@@ -1,11 +1,13 @@
 use arrayvec::ArrayVec;
 use realfft::{RealFftPlanner, RealToComplex};
-use rodio_tap::{FrameReader, FrameReaderConfig, TapReader};
+use rodio_tap::{TapPacket, TapReader};
 use rustfft::num_complex::Complex;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 use tokio::sync::watch::Sender;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug)]
 pub struct FftChannelData {
@@ -213,46 +215,95 @@ pub fn run_custom_visualizer<const C: usize>(
     num_bands: usize,
     normalize_by_fft_size: bool,
     sender: Arc<Sender<FftData>>,
-) -> ! {
-    let reader_config = FrameReaderConfig {
-        time_per_batch: Some(Duration::from_millis(30)),
-        frames_per_batch: None,
-        ..Default::default()
+    cancellation: CancellationToken,
+) {
+    let consumer = match tap_reader.consumer.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => return,
     };
-    let mut reader =
-        FrameReader::<C>::new_with_config(reader_config, move || Some(Arc::clone(&tap_reader)));
+    let Some(mut consumer) = consumer else {
+        return;
+    };
+
     let mut analyzer = None::<CustomSpectrumAnalyzer>;
-    let mut last_sample_rate = 0;
-    reader.run(move |batch| {
-        let channels = batch.channels;
-        let sample_rate = batch.sample_rate_hz;
-        if channels != C {
+    let mut last_sample_rate = 0u32;
+    let mut current_channels = 0usize;
+    let mut batch_frames_target = 0usize;
+    let mut frame_buffer: Vec<ArrayVec<f32, C>> = Vec::new();
+
+    const IDLE_SLEEP_SLICE: Duration = Duration::from_millis(2);
+
+    loop {
+        if cancellation.is_cancelled() {
             return;
         }
-        if sample_rate != last_sample_rate {
-            analyzer = Some(CustomSpectrumAnalyzer::new(
-                C,
-                fft_len,
-                num_bands,
-                sample_rate,
-                20.0,
-                (sample_rate as f32) / 2.0,
-                normalize_by_fft_size,
-            ));
-            last_sample_rate = sample_rate;
+
+        let available = consumer.slots();
+        if available == 0 {
+            thread::sleep(IDLE_SLEEP_SLICE);
+            continue;
         }
-        if let Some(analyzer_ref) = &mut analyzer {
-            if let Some(channel_bins) = analyzer_ref.feed_samples(batch.frames, channels) {
-                let channel_datas = channel_bins
-                    .into_iter()
-                    .map(|bins| FftChannelData { datas: bins })
-                    .collect();
-                let fft_data = FftData {
-                    sample_rate,
-                    channel_datas,
-                };
-                let _ = sender.send(fft_data);
+
+        let Ok(chunk) = consumer.read_chunk(available) else {
+            continue;
+        };
+        let (first, second) = chunk.as_slices();
+        let mut processed = 0usize;
+        for packet in first.iter().chain(second.iter()) {
+            processed += 1;
+            if cancellation.is_cancelled() {
+                chunk.commit(processed);
+                return;
+            }
+            match packet {
+                TapPacket::Format(format) => {
+                    let channels = format.channels as usize;
+                    if format.sample_rate_hz != last_sample_rate || analyzer.is_none() {
+                        analyzer = Some(CustomSpectrumAnalyzer::new(
+                            C,
+                            fft_len,
+                            num_bands,
+                            format.sample_rate_hz,
+                            20.0,
+                            (format.sample_rate_hz as f32) / 2.0,
+                            normalize_by_fft_size,
+                        ));
+                        last_sample_rate = format.sample_rate_hz;
+                    }
+                    current_channels = channels;
+                    batch_frames_target =
+                        ((format.sample_rate_hz as usize) * 30 / 1000).max(1);
+                    frame_buffer.clear();
+                }
+                TapPacket::Frame(frame) => {
+                    if current_channels == 0
+                        || current_channels > C
+                        || frame.len() != current_channels
+                    {
+                        continue;
+                    }
+                    frame_buffer.push(frame.clone());
+                    if frame_buffer.len() >= batch_frames_target {
+                        if let Some(analyzer_ref) = &mut analyzer {
+                            if let Some(channel_bins) =
+                                analyzer_ref.feed_samples(&frame_buffer, current_channels)
+                            {
+                                let channel_datas = channel_bins
+                                    .into_iter()
+                                    .map(|bins| FftChannelData { datas: bins })
+                                    .collect();
+                                let fft_data = FftData {
+                                    sample_rate: last_sample_rate,
+                                    channel_datas,
+                                };
+                                let _ = sender.send(fft_data);
+                            }
+                        }
+                        frame_buffer.clear();
+                    }
+                }
             }
         }
-    });
+        chunk.commit(processed);
+    }
 }
